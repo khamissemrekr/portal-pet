@@ -357,6 +357,26 @@ function toUserFacingError(err) {
   return '작업을 마치지 못했습니다. 다시 시도해 주세요.' + LOG_HINT;
 }
 
+// 저장된 비밀번호를 복호화하지 못했을 때(암호화 키가 바뀐 경우) 공통 처리: 사용자에게 알리고
+// 설정 창을 열어 다시 입력하게 한다. 자동 확인 스케줄러가 주기마다 반복해서 창/알림을 띄우지
+// 않도록 앱 실행 한 번당 한 번만 띄운다(사용자가 직접 누른 동작은 force로 항상 설정 창을 연다).
+let passwordUnreadableNotified = false;
+function handlePasswordUnreadable(err, { force = false } = {}) {
+  console.error('[PortalPet] 저장된 비밀번호 복호화 실패 - 재입력 필요:', err?.cause || err);
+  if (passwordUnreadableNotified && !force) return;
+  passwordUnreadableNotified = true;
+  if (Notification.isSupported()) {
+    new Notification({
+      title: 'PortalPet - 비밀번호를 다시 입력해 주세요',
+      body: credentialStore.PASSWORD_UNREADABLE_MESSAGE,
+    }).show();
+  }
+  openSetupWindow();
+}
+function isPasswordUnreadable(err) {
+  return err instanceof credentialStore.PasswordUnreadableError;
+}
+
 // ===== 서비스 실행: 렌더러의 버튼 클릭 -> Playwright 엔진 호출 =====
 ipcMain.handle('launch-service', async (_evt, serviceKey, regionInput) => {
   const config = credentialStore.loadConfig();
@@ -367,9 +387,16 @@ ipcMain.handle('launch-service', async (_evt, serviceKey, regionInput) => {
   const subdomain = REGIONS[regionInput] || regionInput; // 지역명(예: "경기") 또는 서브도메인 직접 입력 모두 허용
   // "자동 로그인"을 꺼둔 경우 password를 null로 넘긴다 - loginEngine이 자동 입력 없이 사용자가
   // 인증서 창에 직접 입력할 때까지 기다려준다.
-  const password = (autoLogin && config.encryptedPasswordBase64)
-    ? credentialStore.decryptPassword(config.encryptedPasswordBase64)
-    : null;
+  let password = null;
+  if (autoLogin && config.encryptedPasswordBase64) {
+    try {
+      password = credentialStore.decryptPassword(config.encryptedPasswordBase64);
+    } catch (err) {
+      if (!isPasswordUnreadable(err)) throw err;
+      handlePasswordUnreadable(err, { force: true });
+      return { ok: false, error: err.message };
+    }
+  }
 
   try {
     const result = await loginEngine.launchService(serviceKey, subdomain, password, config.browserProfile || null, config.browserChannel || 'chrome', {
@@ -898,9 +925,16 @@ async function runStartupAutoLaunch(isRetry = false) {
   await certAgentWatch.waitForCertAgentsSettled();
   // 자동 로그인이 꺼져 있으면 password를 null로 넘겨 - launchService가 인증서 창에서
   // 사용자의 수동 입력을 기다린다(자동 실행은 되지만 로그인만 직접 하게 됨).
-  const password = (autoLogin && config.encryptedPasswordBase64)
-    ? credentialStore.decryptPassword(config.encryptedPasswordBase64)
-    : null;
+  let password = null;
+  if (autoLogin && config.encryptedPasswordBase64) {
+    try {
+      password = credentialStore.decryptPassword(config.encryptedPasswordBase64);
+    } catch (err) {
+      if (!isPasswordUnreadable(err)) throw err;
+      handlePasswordUnreadable(err);
+      return;
+    }
+  }
 
   const launchOptions = {
     minimizeMessengerOnLaunch: config.minimizeMessengerOnLaunch !== false,
@@ -1178,7 +1212,14 @@ async function runDashboardRefresh() {
   if (config.autoLogin === false || !config.encryptedPasswordBase64) return;
 
   const subdomain = REGIONS[config.region] || config.subdomain;
-  const password = credentialStore.decryptPassword(config.encryptedPasswordBase64);
+  let password;
+  try {
+    password = credentialStore.decryptPassword(config.encryptedPasswordBase64);
+  } catch (err) {
+    if (!isPasswordUnreadable(err)) throw err;
+    handlePasswordUnreadable(err);
+    return;
+  }
 
   try {
     console.log('[PortalPet] 결재 현황 자동 확인 실행...');
@@ -1247,7 +1288,13 @@ function nextFieldTripRetryAttempt(succeeded, retryAttempt) {
 function resolveFieldTripPassword(config, manual) {
   const autoLogin = config.autoLogin !== false;
   if (autoLogin && config.encryptedPasswordBase64) {
-    return credentialStore.decryptPassword(config.encryptedPasswordBase64);
+    try {
+      return credentialStore.decryptPassword(config.encryptedPasswordBase64);
+    } catch (err) {
+      if (!isPasswordUnreadable(err)) throw err;
+      handlePasswordUnreadable(err, { force: manual });
+      return undefined; // 진행하지 않음
+    }
   }
   if (manual && !autoLogin) return null;
   return undefined;
@@ -1411,9 +1458,16 @@ ipcMain.handle('refresh-portal-dashboard', async () => {
   const autoLogin = config.autoLogin !== false;
   if (autoLogin && !config.encryptedPasswordBase64) return { ok: false, error: 'not-configured' };
   const subdomain = REGIONS[config.region] || config.subdomain;
-  const password = (autoLogin && config.encryptedPasswordBase64)
-    ? credentialStore.decryptPassword(config.encryptedPasswordBase64)
-    : null;
+  let password = null;
+  if (autoLogin && config.encryptedPasswordBase64) {
+    try {
+      password = credentialStore.decryptPassword(config.encryptedPasswordBase64);
+    } catch (err) {
+      if (!isPasswordUnreadable(err)) throw err;
+      handlePasswordUnreadable(err, { force: true });
+      return { ok: false, error: err.message };
+    }
+  }
   try {
     const result = await loginEngine.checkPortalDashboard(subdomain, password, config.browserProfile || null, config.browserChannel || 'chrome', {
       certUserName: config.certUserName || '',

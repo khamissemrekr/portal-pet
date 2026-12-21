@@ -67,9 +67,31 @@ function encryptPassword(plainPassword) {
   return safeStorage.encryptString(plainPassword).toString('base64');
 }
 
-function decryptPassword(encryptedBase64) {
-  const buf = Buffer.from(encryptedBase64, 'base64');
-  return safeStorage.decryptString(buf);
+// (신규, 사용자 재현: 2026-12-18 Windows 계정 비밀번호 변경 뒤 자동 로그인 중단) Windows 계정 비밀번호
+// 변경/초기화, 프로필 이전 등으로 safeStorage 암호화 키가 바뀌면 예전에 저장한 비밀번호는 영영
+// 복호화되지 않는다. 날것의 Electron 오류 대신 사용자가 할 일을 알려주는 전용 오류로 바꿔 던진다.
+const PASSWORD_UNREADABLE_MESSAGE =
+  '저장된 비밀번호를 읽을 수 없습니다(Windows 계정 변경 등으로 암호화 키가 바뀐 경우). 설정에서 인증서 비밀번호를 다시 입력해 저장해 주세요.';
+
+class PasswordUnreadableError extends Error {
+  constructor(cause) {
+    super(PASSWORD_UNREADABLE_MESSAGE);
+    this.name = 'PasswordUnreadableError';
+    this.code = 'PASSWORD_UNREADABLE';
+    this.cause = cause;
+  }
 }
 
-module.exports = { loadConfig, saveConfig, encryptPassword, decryptPassword };
+function decryptPassword(encryptedBase64) {
+  try {
+    const buf = Buffer.from(encryptedBase64, 'base64');
+    return safeStorage.decryptString(buf);
+  } catch (err) {
+    throw new PasswordUnreadableError(err);
+  }
+}
+
+module.exports = {
+  loadConfig, saveConfig, encryptPassword, decryptPassword,
+  PasswordUnreadableError, PASSWORD_UNREADABLE_MESSAGE,
+};
